@@ -64,17 +64,12 @@ def capture_foreground_window():
 	display_width, display_height = _logical_window_size(hwnd, width, height)
 	if (display_width, display_height) != (width, height):
 		image = image.Scale(display_width, display_height, wx.IMAGE_QUALITY_HIGH)
-	path = tempfile.mktemp(suffix=".png")
-	try:
+	with tempfile.TemporaryDirectory() as tmpdir:
+		path = os.path.join(tmpdir, "screenshot.png")
 		if not image.SaveFile(path, wx.BITMAP_TYPE_PNG):
 			raise RuntimeError("Unable to encode foreground window screenshot.")
 		with open(path, "rb") as image_file:
 			data = base64.b64encode(image_file.read()).decode("ascii")
-	finally:
-		try:
-			os.unlink(path)
-		except OSError:
-			pass
 	return Capture(
 		image_url="data:image/png;base64," + data,
 		left=left,
