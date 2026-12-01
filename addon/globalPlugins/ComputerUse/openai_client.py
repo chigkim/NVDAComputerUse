@@ -4,6 +4,7 @@ import importlib
 import builtins
 import json
 import platform
+import threading
 import time
 import logHandler
 from datetime import datetime
@@ -12,6 +13,9 @@ log = logHandler.log
 APPROVAL_CANCEL = "cancel"
 APPROVAL_ONCE = "approve_once"
 APPROVAL_ALL = "approve_all"
+# Give focus time to return to the controlled window after a pause dialog closes.
+RESUME_FOCUS_DELAY_SECONDS = 0.5
+PAUSE_SKIPPED_RESULT = "Error: Skipped because the user paused the task"
 
 _ = getattr(builtins, "_", None)
 if not callable(_):
@@ -272,6 +276,10 @@ class ComputerUseSession:
 		self.total_tokens = 0
 		self.error = None
 		self.messages = []
+		self._control_lock = threading.Lock()
+		self._resume_event = threading.Event()
+		self._resume_event.set()
+		self._pause_update = None
 
 	def _log_debug(self, msg, *args):
 		if self.debug_logging:
@@ -283,6 +291,89 @@ class ComputerUseSession:
 
 	def cancel(self):
 		self.cancelled = True
+		self._resume_event.set()
+
+	def request_pause(self):
+		"""Pause the task at the next safe point until resume() or cancel() is called."""
+		with self._control_lock:
+			self._resume_event.clear()
+
+	@property
+	def pause_requested(self):
+		return not self._resume_event.is_set() and not self.cancelled
+
+	def resume(self, instruction=None, approve_all_actions=None):
+		"""Resume a paused task.
+
+		Planned actions that were not performed yet are skipped, a new screenshot is taken, and the optional instruction is sent to the model.
+		"""
+		with self._control_lock:
+			if approve_all_actions is not None:
+				self.approve_all_actions_for_current_task = bool(approve_all_actions)
+			self._pause_update = {"instruction": str(instruction or "").strip()}
+			self._resume_event.set()
+
+	def _wait_if_paused(self):
+		"""Wait while paused. Return the resume update, or None if the task was not paused or was cancelled."""
+		if self._resume_event.is_set():
+			return None
+		self._log_info("Task paused by user.")
+		self.callbacks.task_paused()
+		self._resume_event.wait()
+		with self._control_lock:
+			update = self._pause_update
+			self._pause_update = None
+		if self.cancelled or update is None:
+			return None
+		time.sleep(RESUME_FOCUS_DELAY_SECONDS)
+		return update
+
+	def _skip_tool_calls(self, tool_calls):
+		for tc in tool_calls:
+			if tc.function.name == "computer":
+				try:
+					action = json.loads(tc.function.arguments)
+				except (TypeError, ValueError):
+					action = {}
+				content = compact_tool_result(action, PAUSE_SKIPPED_RESULT)
+			else:
+				content = "Fail|%s|-|-" % tc.function.name
+			self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
+		return len(tool_calls)
+
+	def _add_resume_message(self, update, skipped_actions):
+		instruction = update["instruction"]
+		lines = ["The user paused the task."]
+		if skipped_actions:
+			lines.append("%d planned action(s) were not performed because of the pause." % skipped_actions)
+		if instruction:
+			lines.append("New instructions from the user: %s" % instruction)
+		else:
+			lines.append("The user resumed without new instructions. Continue the task.")
+		lines.append("The screen may have changed while the task was paused, so use the new screenshot.")
+		self.messages.append({"role": "user", "content": "\n".join(lines)})
+		if instruction:
+			self._record_action(_("Resumed with instructions: {instruction}").format(instruction=instruction))
+		else:
+			self._record_action(_("Resumed"))
+
+	def _append_screenshot(self):
+		self.callbacks.action_performed(_("Screenshot"), _("Screenshot"))
+		capture = capture_foreground_window()
+		self._log_debug("Updated screenshot captured: %dx%d" % (capture.display_width, capture.display_height))
+		screenshot_text = "%s\n%s" % (
+			screenshot_text_for_messages(self.messages),
+			screenshot_context_text(capture),
+		)
+		self.messages.append({
+			"role": "user",
+			"content": [
+				{"type": "text", "text": screenshot_text},
+				{"type": "image_url", "image_url": {"url": capture.image_url, "detail": "original"}}
+			]
+		})
+		self._sanitize_messages(self.messages)
+		return capture
 
 	@staticmethod
 	def fetch_available_models(api_key, base_url=None):
@@ -374,6 +465,13 @@ class ComputerUseSession:
 				if self.cancelled:
 					self._log_info("Task cancelled by user.")
 					return _("Task canceled")
+
+				update = self._wait_if_paused()
+				if self.cancelled:
+					return _("Task canceled")
+				if update is not None:
+					self._add_resume_message(update, 0)
+					capture = self._append_screenshot()
 				
 				self._log_info("Sending request to model: %s (Step %d)" % (self.model, step))
 				# Log a summary of messages for debugging without bloating the log with images
@@ -425,9 +523,17 @@ class ComputerUseSession:
 					return message.content or _("Computer Use finished.")
 
 				# Perform actions
-				for tc in tool_calls:
+				for index, tc in enumerate(tool_calls):
 					if self.cancelled:
 						return _("Task canceled")
+
+					update = self._wait_if_paused()
+					if self.cancelled:
+						return _("Task canceled")
+					if update is not None:
+						skipped = self._skip_tool_calls(tool_calls[index:])
+						self._add_resume_message(update, skipped)
+						break
 
 					if tc.function.name == "computer":
 						action = json.loads(tc.function.arguments)
@@ -488,22 +594,7 @@ class ComputerUseSession:
 						})
 				
 				# Fresh screenshot after actions
-				self.callbacks.action_performed(_("Screenshot"), _("Screenshot"))
-				capture = capture_foreground_window()
-				self._log_debug("Updated screenshot captured: %dx%d" % (capture.display_width, capture.display_height))
-
-				screenshot_text = "%s\n%s" % (
-					screenshot_text_for_messages(self.messages),
-					screenshot_context_text(capture),
-				)
-				self.messages.append({
-					"role": "user",
-					"content": [
-						{"type": "text", "text": screenshot_text},
-						{"type": "image_url", "image_url": {"url": capture.image_url, "detail": "original"}}
-					]
-				})
-				self._sanitize_messages(self.messages)
+				capture = self._append_screenshot()
 				step += 1
 				
 		except Exception as exc:

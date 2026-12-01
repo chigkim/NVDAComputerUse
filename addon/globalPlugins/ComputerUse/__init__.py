@@ -126,20 +126,26 @@ class ComputerUseSettingsPanel(SettingsPanel):
 
 
 class TaskDialog(wx.Dialog):
-	def __init__(self, parent):
-		super().__init__(parent, title=_("Computer Use"), size=(560, 320))
+	def __init__(self, parent, resume=False, approve_all_actions=False):
+		title = _("Computer Use Paused") if resume else _("Computer Use")
+		super().__init__(parent, title=title, size=(560, 320))
+		self.resume = resume
 		self.task = None
 		self.approve_all_actions_for_task = False
 		main = wx.BoxSizer(wx.VERTICAL)
-		label = wx.StaticText(self, label=_("Task to perform in the foreground application:"))
+		if resume:
+			label_text = _("New instructions for the task (optional):")
+		else:
+			label_text = _("Task to perform in the foreground application:")
+		label = wx.StaticText(self, label=label_text)
 		main.Add(label, flag=wx.LEFT | wx.RIGHT | wx.TOP, border=guiHelper.BORDER_FOR_DIALOGS)
 		self.prompt = wx.TextCtrl(self, style=wx.TE_MULTILINE | wx.TE_RICH, size=(520, 180))
 		main.Add(self.prompt, proportion=1, flag=wx.EXPAND | wx.ALL, border=guiHelper.BORDER_FOR_DIALOGS)
 		self.approve_all_actions = wx.CheckBox(self, label=_("Approve All actions for this task"))
-		self.approve_all_actions.SetValue(False)
+		self.approve_all_actions.SetValue(bool(approve_all_actions))
 		main.Add(self.approve_all_actions, flag=wx.LEFT | wx.RIGHT | wx.BOTTOM, border=guiHelper.BORDER_FOR_DIALOGS)
 		buttons = self.CreateButtonSizer(wx.OK | wx.CANCEL)
-		self.FindWindowById(wx.ID_OK).SetLabel(_("Perform"))
+		self.FindWindowById(wx.ID_OK).SetLabel(_("Resume") if resume else _("Perform"))
 		main.Add(buttons, flag=wx.ALIGN_RIGHT | wx.ALL, border=guiHelper.BORDER_FOR_DIALOGS)
 		self.SetSizer(main)
 		self.Bind(wx.EVT_BUTTON, self.on_perform, id=wx.ID_OK)
@@ -147,7 +153,7 @@ class TaskDialog(wx.Dialog):
 
 	def on_perform(self, event):
 		task = self.prompt.GetValue().strip()
-		if not task:
+		if not task and not self.resume:
 			gui.messageBox(_("Enter a task first."), _("Computer Use"), wx.OK | wx.ICON_WARNING, self)
 			return
 		self.task = task
@@ -198,6 +204,9 @@ class _Callbacks:
 	def action_performed(self, speech_label, log_label):
 		return self.plugin.action_performed(speech_label, log_label)
 
+	def task_paused(self):
+		return self.plugin.task_paused()
+
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	scriptCategory = _("Computer Use")
@@ -211,6 +220,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.session = None
 		self.worker = None
 		self.cancel_worker = None
+		self._control_dialog_open = False
 		self._runtime_warning_agreed = False
 
 	def terminate(self):
@@ -236,6 +246,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.speak_and_wait(
 			speech_label,
 			minimum_duration=self._action_speech_duration(speech_label),
+		)
+
+	def task_paused(self):
+		wx.CallAfter(
+			ui.message,
+			_("Computer Use paused. Press NVDA+Shift+Control+U to resume or cancel."),
 		)
 
 	def speak_and_wait(self, message, minimum_duration=0.0):
@@ -315,9 +331,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def script_open_task_dialog(self, gesture):
 		if self.worker is not None and self.worker.is_alive():
-			if self.cancel_worker is None or not self.cancel_worker.is_alive():
-				self.cancel_worker = threading.Thread(target=self._cancel_running_task, daemon=True)
-				self.cancel_worker.start()
+			self._control_running_task()
 			return
 		settings = config_handler.config["ComputerUse"]
 		if not settings["api_key"]:
@@ -336,6 +350,68 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			wx.CallAfter(self.open_task_dialog)
 
 		gui.runScriptModalDialog(dialog, callback)
+
+	def _control_running_task(self):
+		session = self.session
+		if session is None or session.cancelled or self._control_dialog_open:
+			return
+		if self.cancel_worker is not None and self.cancel_worker.is_alive():
+			return
+		if session.pause_requested:
+			self._open_resume_dialog(session)
+		else:
+			self._open_pause_dialog(session)
+
+	def _open_pause_dialog(self, session):
+		dialog = wx.MessageDialog(
+			gui.mainFrame,
+			_("Pause or cancel the running Computer Use task?"),
+			_("Computer Use"),
+			wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION,
+		)
+		dialog.SetYesNoCancelLabels(_("Pause"), _("Cancel Task"), _("Keep Running"))
+		self._control_dialog_open = True
+
+		def callback(result):
+			self._control_dialog_open = False
+			if self.session is not session or session.cancelled:
+				return
+			if result == wx.ID_YES:
+				session.request_pause()
+				ui.message(_("Pausing Computer Use after the current step."))
+			elif result == wx.ID_NO:
+				self._start_cancel_worker()
+
+		gui.runScriptModalDialog(dialog, callback)
+
+	def _open_resume_dialog(self, session):
+		dialog = TaskDialog(
+			gui.mainFrame,
+			resume=True,
+			approve_all_actions=session.approve_all_actions_for_current_task,
+		)
+		dialog.Raise()
+		self._control_dialog_open = True
+
+		def callback(result):
+			self._control_dialog_open = False
+			if self.session is not session or session.cancelled:
+				return
+			if result == wx.ID_OK:
+				session.resume(
+					instruction=dialog.task,
+					approve_all_actions=dialog.approve_all_actions_for_task,
+				)
+			else:
+				self._start_cancel_worker()
+
+		gui.runScriptModalDialog(dialog, callback)
+
+	def _start_cancel_worker(self):
+		if self.cancel_worker is not None and self.cancel_worker.is_alive():
+			return
+		self.cancel_worker = threading.Thread(target=self._cancel_running_task, daemon=True)
+		self.cancel_worker.start()
 
 	def _cancel_running_task(self):
 		self.speak_and_wait(_("Canceling computer use."))
@@ -358,7 +434,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.start_task(dialog.task, approve_all_actions=dialog.approve_all_actions_for_task)
 
 		gui.runScriptModalDialog(dialog, callback)
-	script_open_task_dialog.__doc__ = _("Open a prompt to perform a task in the foreground application using OpenAI Computer Use.")
+	script_open_task_dialog.__doc__ = _("Open a prompt to perform a task in the foreground application using OpenAI Computer Use. While a task is running, pause, resume or cancel it.")
 
 	def start_task(self, task, approve_all_actions=False):
 		settings = config_handler.config["ComputerUse"]

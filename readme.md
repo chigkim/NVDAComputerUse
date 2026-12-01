@@ -15,7 +15,7 @@ Computer Use lets you describe a task in an NVDA dialog and have Computer Use to
 
 The add-on captures the active window, sends the screenshot to the configured model, and follows the model's mouse and keyboard actions until the task is complete, cancelled, or an error occurs.
 
-The same shortcut is used to abort while a task is running.
+While a task is running, press the same shortcut to choose Pause, Cancel Task or Keep Running. The task pauses after the current action finishes. Press the shortcut again while paused to open the task dialog. You can type new instructions to steer the model, or leave the field empty, then choose Resume. Choosing Cancel in that dialog cancels the task. When the task resumes, any planned actions it had not performed yet are skipped, and the model gets a new screenshot.
 
 ## Development
 
